@@ -13,6 +13,7 @@ import time
 import random
 import math
 import contextlib
+import re
 from collections import Counter
 from collections.abc import Callable
 from lib import model, lichess
@@ -159,6 +160,7 @@ class EngineWrapper:
         online_moves_cfg = engine_cfg.online_moves
         draw_or_resign_cfg = engine_cfg.draw_or_resign
         lichess_bot_tbs = engine_cfg.lichess_bot_tbs
+        multipv_random_cfg = engine_cfg.multipv_random
 
         best_move: MOVE
         best_move = get_book_move(board, game, polyglot_cfg)
@@ -184,7 +186,7 @@ class EngineWrapper:
                                                is_correspondence, correspondence_move_time)
 
             try:
-                best_move = self.search(board, time_limit, can_ponder, draw_offered, best_move)
+                best_move = self.search(board, time_limit, can_ponder, draw_offered, best_move, multipv_random_cfg)
             except chess.engine.EngineError as error:
                 BadMove = (chess.IllegalMoveError, chess.InvalidMoveError)
                 if not any(isinstance(e, BadMove) for e in error.args):
@@ -250,7 +252,7 @@ class EngineWrapper:
         return result
 
     def search(self, board: chess.Board, time_limit: chess.engine.Limit, ponder: bool, draw_offered: bool,
-               root_moves: MOVE) -> chess.engine.PlayResult:
+               root_moves: MOVE, multipv_random_cfg: Configuration | None = None) -> chess.engine.PlayResult:
         """
         Tell the engine to search.
 
@@ -259,19 +261,153 @@ class EngineWrapper:
         :param ponder: Whether the engine can ponder.
         :param draw_offered: Whether the bot was offered a draw.
         :param root_moves: If it is a list, the engine will only play a move that is in `root_moves`.
+        :param multipv_random_cfg: Configuration for weighted random MultiPV move selection.
         :return: The move to play.
         """
         time_limit = self.add_go_commands(time_limit)
-        result = self.engine.play(board,
-                                  time_limit,
-                                  info=chess.engine.INFO_ALL,
-                                  ponder=ponder,
-                                  draw_offered=draw_offered,
-                                  root_moves=root_moves if isinstance(root_moves, list) else None)
+
+        if multipv_random_cfg and multipv_random_cfg.enabled:
+            result = self._search_multipv_random(board, time_limit, root_moves, multipv_random_cfg)
+        else:
+            result = self.engine.play(board,
+                                      time_limit,
+                                      info=chess.engine.INFO_ALL,
+                                      ponder=ponder,
+                                      draw_offered=draw_offered,
+                                      root_moves=root_moves if isinstance(root_moves, list) else None)
         # Use null_score to have no effect on draw/resign decisions
         null_score = chess.engine.PovScore(chess.engine.Mate(1), board.turn)
         self.scores.append(result.info.get("score", null_score))
         return self.offer_draw_or_resign(result, board)
+
+    def _search_multipv_random(self, board: chess.Board, time_limit: chess.engine.Limit,
+                                root_moves: MOVE, cfg: Configuration) -> chess.engine.PlayResult:
+        """
+        Search with MultiPV and select a move using weighted random selection.
+
+        :param board: The current position.
+        :param time_limit: Search time limit.
+        :param root_moves: If it is a list, only consider these moves.
+        :param cfg: The multipv_random configuration.
+        :return: The selected move as a PlayResult.
+        """
+        selection = getattr(cfg, 'selection', 'policy')
+        if selection == "policy":
+            return self._search_policy_weighted(board, time_limit, root_moves, cfg)
+        else:
+            return self._search_score_weighted(board, time_limit, root_moves, cfg)
+
+    def _search_policy_weighted(self, board: chess.Board, time_limit: chess.engine.Limit,
+                                 root_moves: MOVE, cfg: Configuration) -> chess.engine.PlayResult:
+        """
+        Use lc0's VerboseMoveStats to get policy probabilities and sample from them.
+
+        :param board: The current position.
+        :param time_limit: Search time limit.
+        :param root_moves: If it is a list, only consider these moves.
+        :param cfg: The multipv_random configuration.
+        :return: The selected move as a PlayResult.
+        """
+        # Enable VerboseMoveStats to get per-move policy probabilities
+        try:
+            self.engine.configure({"VerboseMoveStats": True})
+        except chess.engine.EngineError:
+            logger.warning("Engine does not support VerboseMoveStats. Falling back to normal play.")
+            return self.engine.play(board, time_limit, info=chess.engine.INFO_ALL)
+
+        move_policies: dict[str, float] = {}
+        last_info: chess.engine.InfoDict = {}
+
+        with self.engine.analysis(board, time_limit,
+                                  root_moves=root_moves if isinstance(root_moves, list) else None) as analysis:
+            for info in analysis:
+                if "string" in info:
+                    match = re.match(r'(\S+)\s+.*\(P:\s*([\d.]+)%\)', info["string"])
+                    if match:
+                        move_policies[match.group(1)] = float(match.group(2))
+                if "pv" in info and info["pv"]:
+                    last_info = dict(info)
+
+        # Disable VerboseMoveStats after search
+        with contextlib.suppress(chess.engine.EngineError):
+            self.engine.configure({"VerboseMoveStats": False})
+
+        if not move_policies:
+            logger.warning("No policy data found in engine output. Falling back to best move.")
+            if last_info and "pv" in last_info:
+                return chess.engine.PlayResult(last_info["pv"][0], ponder=None, info=last_info)
+            return self.engine.play(board, time_limit, info=chess.engine.INFO_ALL)
+
+        # Filter to root_moves if specified
+        if isinstance(root_moves, list):
+            root_ucis = {m.uci() for m in root_moves}
+            move_policies = {m: p for m, p in move_policies.items() if m in root_ucis}
+            if not move_policies:
+                return chess.engine.PlayResult(root_moves[0], ponder=None, info=last_info)
+
+        # Filter moves below the policy threshold, always keeping the best move
+        min_policy = getattr(cfg, 'min_policy', 0.0)
+        if min_policy > 0.0:
+            best_move = max(move_policies, key=move_policies.get)
+            move_policies = {m: p for m, p in move_policies.items() if p >= min_policy or m == best_move}
+
+        moves = list(move_policies.keys())
+        weights = list(move_policies.values())
+        selected_uci = random.choices(moves, weights=weights, k=1)[0]
+        selected_move = chess.Move.from_uci(selected_uci)
+
+        top_5 = sorted(move_policies.items(), key=lambda x: x[1], reverse=True)[:5]
+        top_5_str = ", ".join(f"{m}={p:.1f}%" for m, p in top_5)
+        logger.info(f"Policy weighted random: selected {selected_uci} from {len(moves)} candidates "
+                     f"(top 5: {top_5_str})")
+
+        return chess.engine.PlayResult(selected_move, ponder=None, info=last_info)
+
+    def _search_score_weighted(self, board: chess.Board, time_limit: chess.engine.Limit,
+                                root_moves: MOVE, cfg: Configuration) -> chess.engine.PlayResult:
+        """
+        Use MultiPV centipawn scores for weighted random selection.
+
+        :param board: The current position.
+        :param time_limit: Search time limit.
+        :param root_moves: If it is a list, only consider these moves.
+        :param cfg: The multipv_random configuration.
+        :return: The selected move as a PlayResult.
+        """
+        multipv = cfg.multipv
+        max_diff = cfg.max_score_difference
+
+        infos = self.engine.analyse(board,
+                                    time_limit,
+                                    multipv=multipv,
+                                    root_moves=root_moves if isinstance(root_moves, list) else None)
+
+        valid = [info for info in infos if "score" in info and "pv" in info and info["pv"]]
+        if not valid:
+            return self.engine.play(board, time_limit, info=chess.engine.INFO_ALL)
+
+        def score_to_cp(score: chess.engine.PovScore) -> float:
+            cp = score.relative.score(mate_score=10000)
+            return float(cp) if cp is not None else 0.0
+
+        valid.sort(key=lambda info: score_to_cp(info["score"]), reverse=True)
+        best_cp = score_to_cp(valid[0]["score"])
+        candidates = [info for info in valid if best_cp - score_to_cp(info["score"]) <= max_diff]
+        if not candidates:
+            candidates = [valid[0]]
+
+        scores_cp = [score_to_cp(info["score"]) for info in candidates]
+        min_score = min(scores_cp)
+        weights = [s - min_score + 1.0 for s in scores_cp]
+
+        selected_info = random.choices(candidates, weights=weights, k=1)[0]
+        selected_move = selected_info["pv"][0]
+
+        candidate_strs = [f"{c['pv'][0]}={score_to_cp(c['score']):.0f}cp" for c in candidates]
+        logger.info(f"Score weighted random: selected {selected_move} from {len(candidates)} candidates "
+                     f"(scores: {candidate_strs})")
+
+        return chess.engine.PlayResult(selected_move, ponder=None, info=selected_info)
 
     def comment_index(self, move_stack_index: int) -> int:
         """
