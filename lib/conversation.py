@@ -45,6 +45,7 @@ class Conversation:
         self.version = version
         self.challengers = challenge_queue
         self.messages: list[ChatLine] = []
+        self.fake_think_time_override: bool | None = None
 
     command_prefix = "!"
 
@@ -58,6 +59,12 @@ class Conversation:
         logger.info(f"*** {self.game.url()} [{line.room}] {line.username}: {line.text}")
         if line.text[0] == self.command_prefix:
             self.command(line, line.text[1:].lower())
+        elif line.text.strip().lower() == "slow":
+            self.fake_think_time_override = True
+            self.send_reply(line, "Okay, I'll take my time.")
+        elif line.text.strip().lower() == "fast":
+            self.fake_think_time_override = False
+            self.send_reply(line, "Okay, I'll play faster.")
 
     def command(self, line: ChatLine, cmd: str) -> None:
         """

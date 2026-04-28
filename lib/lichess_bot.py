@@ -738,7 +738,7 @@ def play_game(li: lichess.Lichess,
                                              is_correspondence,
                                              correspondence_move_time,
                                              engine_cfg,
-                                             fake_think_time(config, board, game))
+                                             fake_think_time(config, board, game, conversation))
                             time.sleep(to_seconds(delay))
                         elif is_game_over(game):
                             tell_user_game_result(game, board)
@@ -821,11 +821,15 @@ def say_hello(conversation: Conversation, hello: str, hello_spectators: str, boa
         conversation.send_message("spectator", hello_spectators)
 
 
-def fake_think_time(config: Configuration, board: chess.Board, game: model.Game) -> datetime.timedelta:
+def fake_think_time(config: Configuration, board: chess.Board, game: model.Game,
+                    conversation: Conversation) -> datetime.timedelta:
     """Calculate how much time we should wait for fake_think_time."""
     sleep = seconds(0.0)
 
-    if config.fake_think_time and len(board.move_stack) > 9:
+    enabled = conversation.fake_think_time_override if conversation.fake_think_time_override is not None else config.fake_think_time
+    if enabled and len(board.move_stack) <= 9:
+        sleep = seconds(0.75)
+    elif enabled:
         remaining = max(seconds(0), game.my_remaining_time() - msec(config.move_overhead))
         delay = remaining * 0.025
         accel = 0.99 ** (len(board.move_stack) - 10)
